@@ -1,5 +1,7 @@
 # CCUsageBar
 
+> ⚠️ **Solo macOS.** Usa AppKit/Cocoa (barra de menú nativa) y `openpty()` de Darwin — no funciona en Windows ni Linux tal cual.
+
 Icono de barra de menú para macOS que muestra el uso de [Claude Code](https://claude.com/claude-code) (`/usage`) sin abrir una terminal ni interrumpir tu sesión actual.
 
 Clic en el icono → corre `/usage` en una pseudo-terminal oculta → te muestra el resultado en un popover con barras de progreso.
