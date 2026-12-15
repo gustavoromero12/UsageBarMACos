@@ -1,90 +1,78 @@
 # CCUsageBar
 
-> ⚠️ **Solo macOS.** Usa AppKit/Cocoa (barra de menú nativa) y `openpty()` de Darwin — no funciona en Windows ni Linux tal cual.
+> ⚠️ **Solo macOS.** Usa AppKit y `openpty()` de Darwin.
 
-Icono de barra de menú para macOS que muestra el uso de [Claude Code](https://claude.com/claude-code) (`/usage`) sin abrir una terminal ni interrumpir tu sesión actual.
+Icono en la barra de menú que muestra tu uso de [Claude Code](https://claude.com/claude-code) (`/usage`) sin abrir una terminal ni interrumpir tu sesión.
 
-Clic en el icono → corre `/usage` en una pseudo-terminal oculta → te muestra el resultado en un popover con barras de progreso.
+## Qué hace
 
-## Por qué existe
-
-`/usage` es un comando de barra que solo funciona dentro de una sesión interactiva de Claude Code — no hay un `claude usage` como comando de terminal directo. Esta app abre esa sesión en segundo plano (usando una pseudo-terminal real, no una simulación), le manda `/usage`, reconstruye la pantalla con un mini-emulador de terminal escrito desde cero, y te muestra solo el resultado.
-
-## Seguridad
-
-- 100% Swift, un solo archivo, sin dependencias de terceros.
-- No hace ninguna llamada de red propia — solo lee la salida local de tu `claude` ya instalado y autenticado.
-- No toca, guarda ni transmite tu token de Claude (vive en el Llavero de macOS; solo `claude` lo usa, esta app nunca lo lee).
-- Se compila localmente con `swiftc` (el compilador de Apple) — no hay binario de terceros que descargar ni Gatekeeper que saltar.
+- Porcentaje de la sesión actual y una mini barra de color en la barra de menú.
+- Se actualiza sola cada 5 minutos y al despertar la Mac.
+- Avisos al pasar el 80% y el 95%, y cuando un límite se reinicia.
+- Panel en español con tarjetas y cuenta regresiva ("Se reinicia en 2 h 15 min").
+- Modo pequeño y grande.
+- Panel flotante: botón de pin o arrastrarlo fuera de la barra. Recuerda tamaño y posición.
 
 ## Requisitos
 
-- macOS con Xcode Command Line Tools instaladas (`xcode-select --install` si no las tienes).
-- [Claude Code](https://claude.com/claude-code) instalado y autenticado (`claude` debe funcionar desde tu terminal).
+- macOS 11 o posterior (Apple Silicon o Intel). Probada en macOS 26.
+- Herramientas de línea de comandos de Apple: `xcode-select --install`
+- [Claude Code](https://claude.com/claude-code) instalado y con sesión iniciada con un plan de suscripción: abre `claude` una vez y comprueba que `/usage` muestre porcentajes. Probada con la versión 2.1.347.
 
 ## Instalación
 
 ```bash
-git clone <URL-de-este-repo>
-cd CCUsageBar
-swiftc CCUsageBar.swift -o CCUsageBar
-open CCUsageBar
+git clone https://github.com/gustavoromero12/UsageBarMACos.git
+cd UsageBarMACos
+bash install.sh
 ```
 
-Aparece un icono con forma de gauge en tu barra de menú. Clic para ver tu uso (tarda unos 3-8 segundos en cargar).
+El script compila la app en tu Mac, la copia a `~/Library/Application Support/CCUsageBar/` y la deja arrancando al iniciar sesión.
 
-Muévelo a `~/Applications` si quieres tenerlo ordenado:
+**Actualizar:** `git pull && bash install.sh`
+**Desinstalar:** `bash install.sh --quitar`
+
+Si instalaste una versión anterior creando tu propio LaunchAgent a mano, quítalo primero para no tener dos:
 
 ```bash
-mkdir -p ~/Applications
-mv CCUsageBar ~/Applications/
+launchctl bootout gui/$(id -u)/NOMBRE_DE_TU_AGENTE
+rm ~/Library/LaunchAgents/NOMBRE_DE_TU_AGENTE.plist
 ```
 
-## Arranque automático (opcional)
+## Uso
 
-Para que se abra solo al iniciar sesión o al despertar la Mac, créate un LaunchAgent. Copia esto en `~/Library/LaunchAgents/com.tuusuario.ccusagebar.plist` (ajusta `TU_USUARIO` y la ruta al binario):
+| Acción | Cómo |
+|---|---|
+| Abrir el panel | Clic en el icono |
+| Menú (actualizar, tamaño, flotante, salir) | Clic derecho |
+| Mover el icono | ⌘ + arrastrar |
+| Dejar el panel fijo | Botón de pin, o arrastrarlo fuera de la barra |
 
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.TU_USUARIO.ccusagebar</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/Users/TU_USUARIO/CCUsageBar/CCUsageBar</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <false/>
-    <key>ProcessType</key>
-    <string>Interactive</string>
-</dict>
-</plist>
-```
+**Avisos:** se envían con `osascript`. Si no aparecen, activa las notificaciones de **Editor de Scripts** en Ajustes del Sistema → Notificaciones.
 
-Luego:
+## Consumo
 
-```bash
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.TU_USUARIO.ccusagebar.plist
-```
+En reposo usa unos 30 MB de memoria. Cada actualización abre Claude Code unos segundos en segundo plano (pico de unos 200 MB). Consultar `/usage` no envía ningún mensaje al modelo.
 
-## Cómo funciona (por dentro)
+## Seguridad
 
-1. Abre una pseudo-terminal real (`openpty`) y lanza `claude` conectado a ella.
-2. Detecta el diálogo de "trust this folder" (si aparece) y lo acepta automáticamente.
-3. Manda `/usage` cuando la sesión está lista.
-4. Espera a que la pantalla se estabilice (sin nuevos bytes por ~1.4s).
-5. Reconstruye la pantalla final con un mini-emulador de terminal (interpreta cursor, colores, bordes ANSI) — no depende de ninguna librería de terminal externa.
-6. Parsea el texto reconstruido buscando los porcentajes de uso y las fechas de reset, y los dibuja como tarjetas con barra de progreso.
-7. Cierra la sesión de `claude` que abrió.
+- Un solo archivo Swift, sin dependencias de terceros, compilado en tu propia Mac.
+- No hace llamadas de red propias: la conexión la hace tu `claude`.
+- No lee ni guarda tu token.
+- Abre `claude` siempre en una carpeta propia y vacía (`~/Library/Application Support/CCUsageBar/workspace`), y solo ahí acepta el diálogo "trust this folder".
+- La sesión oculta no carga conectores MCP ni escribe en tu historial de prompts. Tus hooks globales de Claude Code, si tienes, sí se ejecutan.
 
-## Limitaciones conocidas
+## Cómo funciona
 
-- Depende del texto que imprime `/usage`. Si una actualización de Claude Code cambia ese formato, la detección puede fallar — en ese caso el popover cae a mostrar el texto plano en vez de romperse en silencio.
-- Cada clic abre y cierra una sesión real de Claude Code en segundo plano (toma unos segundos).
+1. Lanza `claude` en una pseudo-terminal oculta.
+2. Envía `/usage` y espera a que la pantalla se estabilice.
+3. Reconstruye la pantalla con un mini emulador de terminal y extrae porcentajes y reinicios.
+4. Cierra la sesión.
+
+## Limitaciones
+
+- Depende del texto en inglés que imprime `/usage`. Si Claude Code cambia ese formato, la app puede dejar de leerlo hasta que se ajuste.
+- Si no hay sesión iniciada, muestra un error tras 30 segundos.
 
 ## Licencia
 

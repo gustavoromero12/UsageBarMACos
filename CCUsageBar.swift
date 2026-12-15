@@ -1,5 +1,6 @@
 import Cocoa
 import Darwin
+import QuartzCore
 
 // CCUsageBar (versión propia) — icono en la barra de menú que corre /usage
 // de Claude Code en una pseudo-terminal oculta y muestra el resultado real.
@@ -231,8 +232,10 @@ func resolveClaudePath() -> String {
         try p.run()
         p.waitUntilExit()
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        if let s = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-            return s
+        // El .zshrc puede imprimir cosas: sirve solo una línea que sea un ejecutable.
+        let lines = String(decoding: data, as: UTF8.self).components(separatedBy: "\n")
+        if let found = lines.reversed().first(where: { $0.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: $0) }) {
+            return found
         }
     } catch {}
     return candidates[0]
@@ -258,9 +261,17 @@ final class UsageFetcher {
 
             let process = Process()
             process.executableURL = URL(fileURLWithPath: self.claudePath)
-            process.arguments = []
+            process.arguments = ["--strict-mcp-config", "--permission-mode", "default"]  // sin conectores: arranca más ligero
+            // Carpeta propia y vacía: el "trust this folder" solo se acepta aquí.
+            let workspace = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/CCUsageBar/workspace")
+            try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+            process.currentDirectoryURL = workspace
             var env = ProcessInfo.processInfo.environment
             env["TERM"] = "xterm-256color"
+            env["CLAUDE_CODE_SKIP_PROMPT_HISTORY"] = "1"  // no llenar el historial cada 5 min
+            // Lanzada al iniciar sesión, el PATH es mínimo (claude por npm necesita node).
+            let claudeDir = (self.claudePath as NSString).deletingLastPathComponent
+            env["PATH"] = [claudeDir, "/opt/homebrew/bin", "/usr/local/bin", env["PATH"] ?? "/usr/bin:/bin"].joined(separator: ":")
             process.environment = env
             process.standardInput = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
             process.standardOutput = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
@@ -270,6 +281,7 @@ final class UsageFetcher {
             let lock = NSLock()
             masterHandle.readabilityHandler = { handle in
                 let data = handle.availableData
+                if data.isEmpty { handle.readabilityHandler = nil; return }  // EOF: evita bucle de lecturas vacías
                 lock.lock(); collected.append(data); lock.unlock()
             }
 
@@ -285,7 +297,7 @@ final class UsageFetcher {
 
             func bufferString() -> String {
                 lock.lock(); defer { lock.unlock() }
-                return String(data: collected, encoding: .utf8) ?? ""
+                return String(decoding: collected, as: UTF8.self)
             }
             func bufferSize() -> Int {
                 lock.lock(); defer { lock.unlock() }
@@ -297,7 +309,7 @@ final class UsageFetcher {
             var lastSize = -1
             var lastChange = Date()
             let start = Date()
-            let timeout: TimeInterval = 20
+            let timeout: TimeInterval = 30
 
             while Date().timeIntervalSince(start) < timeout {
                 Thread.sleep(forTimeInterval: 0.25)
@@ -307,13 +319,13 @@ final class UsageFetcher {
                 let text = previewGrid.renderPlainText(trimTrailingBlankLines: false)
 
                 if !trustSent && text.contains("trust this folder") {
-                    masterHandle.write("\r".data(using: .utf8)!)
+                    _ = Darwin.write(master, "\r", 1)
                     trustSent = true
                     continue
                 }
-                if !usageSent && (text.contains("auto mode on") || text.contains("Try \"create") || text.contains("/effort")) {
+                if !usageSent && (text.contains("? for shortcuts") || text.contains("auto mode on") || text.contains("Try \"create") || text.contains("/effort")) {
                     Thread.sleep(forTimeInterval: 0.3)
-                    masterHandle.write("/usage\r".data(using: .utf8)!)
+                    _ = Darwin.write(master, "/usage\r", 7)
                     usageSent = true
                     continue
                 }
@@ -323,7 +335,13 @@ final class UsageFetcher {
                         lastSize = size
                         lastChange = Date()
                     } else if Date().timeIntervalSince(lastChange) > 1.4 {
-                        break
+                        // /usage ahora carga en dos fases ("Refreshing…" y luego
+                        // "Scanning local sessions…"). Solo se da por terminado
+                        // cuando ya hay porcentajes y ninguna fase sigue cargando.
+                        let g = TerminalGrid(width: 110, height: 60)
+                        g.feed(bufferString())
+                        let t = g.renderPlainText()
+                        if t.contains("% used") && !t.contains("Refreshing") && !t.contains("Scanning") { break }
                     }
                 }
             }
@@ -341,7 +359,7 @@ final class UsageFetcher {
 
             DispatchQueue.main.async {
                 if !usageSent || rendered.isEmpty {
-                    completion(.failure(NSError(domain: "CCUsageBar", code: 2, userInfo: [NSLocalizedDescriptionKey: "No se pudo leer /usage a tiempo."])))
+                    completion(.failure(NSError(domain: "CCUsageBar", code: 2, userInfo: [NSLocalizedDescriptionKey: "No se pudo leer /usage a tiempo. Abre claude en la Terminal y comprueba que hayas iniciado sesión."])))
                 } else {
                     completion(.success(rendered))
                 }
@@ -350,12 +368,88 @@ final class UsageFetcher {
     }
 }
 
-// MARK: - Presentación bonita del /usage (parseo + tarjetas con barra de progreso)
+// MARK: - Datos y traducción
 
 struct UsageSection {
     let title: String
     let percent: Int
+    let resetDate: Date?
     let resetText: String
+}
+
+struct UsageData {
+    let sections: [UsageSection]
+    let footer: [String]
+    let contributors: [(percent: Int, tip: String)]
+    let credits: String?
+    let fetchedAt: Date
+}
+
+func regexGroups(_ pattern: String, _ text: String) -> [String]? {
+    guard let re = try? NSRegularExpression(pattern: pattern),
+          let m = re.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
+    return (0..<m.numberOfRanges).map { i in
+        Range(m.range(at: i), in: text).map { String(text[$0]) } ?? ""
+    }
+}
+
+// "Resets 11pm (America/Tegucigalpa) · …"  o  "Resets Dec 21 at 2:59am (…)"
+func parseResetDate(_ text: String, now: Date = Date()) -> Date? {
+    let pattern = "Resets (?:([A-Z][a-z]{2}) (\\d{1,2})(?: at|,)? )?(\\d{1,2})(?::(\\d{2}))?(am|pm)(?: \\(([^)]+)\\))?"
+    guard let g = regexGroups(pattern, text), var hour = Int(g[3]) else { return nil }
+    hour %= 12
+    if g[5] == "pm" { hour += 12 }
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(identifier: g[6]) ?? .current
+    var comps = cal.dateComponents([.year, .month, .day], from: now)
+    comps.hour = hour
+    comps.minute = Int(g[4]) ?? 0
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    if let m = months.firstIndex(of: g[1]), let day = Int(g[2]) {
+        comps.month = m + 1
+        comps.day = day
+        guard let date = cal.date(from: comps) else { return nil }
+        return date < now.addingTimeInterval(-86400) ? cal.date(byAdding: .year, value: 1, to: date) : date
+    }
+    guard let date = cal.date(from: comps) else { return nil }
+    return date < now ? cal.date(byAdding: .day, value: 1, to: date) : date
+}
+
+func countdownText(to date: Date) -> String {
+    let minutes = Int((date.timeIntervalSinceNow / 60).rounded(.up))
+    if minutes <= 0 { return "Reiniciando…" }
+    if minutes < 60 { return "Se reinicia en \(minutes) min" }
+    if minutes < 1440 { return "Se reinicia en \(minutes / 60) h \(minutes % 60) min" }
+    return "Se reinicia en \(minutes / 1440) d \((minutes % 1440) / 60) h"
+}
+
+func spanishTitle(_ title: String) -> String {
+    if title == "Current session" { return "Sesión actual" }
+    if title == "Current week (all models)" { return "Semana (todos)" }
+    if let g = regexGroups("^Current week \\((.+?)(?: only)?\\)$", title) { return "Semana (\(g[1]))" }
+    return title
+}
+
+func spanishTip(_ tip: String) -> String {
+    let rules: [(String, String)] = [
+        ("^Start fresh when you switch tasks.*", "Empieza de cero al cambiar de tarea · /clear"),
+        ("^Turn off MCP servers you don't use · (\\S+) tokens per request", "Apaga conectores que no uses · $1 tokens por petición"),
+        ("^Run (\\S+) on a cheaper model", "Usa $1 con un modelo más barato"),
+        ("^Ask (\\S+) for less · up to (\\S+) tokens, (\\d+) times?", "Pide menos a $1 · hasta $2 tokens, $3 veces"),
+        ("^Compact before you step away.*", "Compacta antes de ausentarte · /compact"),
+    ]
+    for (pattern, template) in rules {
+        if tip.range(of: pattern, options: .regularExpression) != nil {
+            return tip.replacingOccurrences(of: pattern, with: template, options: .regularExpression)
+        }
+    }
+    return tip
+}
+
+func spanishCredits(_ line: String) -> String {
+    if line.hasPrefix("Usage credits are off") { return "Créditos de uso: desactivados" }
+    if line.hasPrefix("Usage credits are on") { return "Créditos de uso: activados" }
+    return line
 }
 
 func extractPercent(_ line: String) -> Int? {
@@ -389,7 +483,8 @@ func parseUsageSections(_ text: String) -> [UsageSection] {
             break
         }
 
-        sections.append(UsageSection(title: title, percent: percent, resetText: resetText))
+        sections.append(UsageSection(title: spanishTitle(title), percent: percent,
+                                     resetDate: parseResetDate(resetText), resetText: resetText))
     }
     return sections
 }
@@ -400,6 +495,59 @@ func parseFooterLines(_ text: String) -> [String] {
         .filter { $0.lowercased().contains("promo") }
 }
 
+// Tips de "What's contributing to your usage?" (líneas "77%  Start fresh…").
+func parseContributors(_ text: String) -> [(percent: Int, tip: String)] {
+    var out: [(Int, String)] = []
+    for raw in text.components(separatedBy: "\n") {
+        let line = raw.trimmingCharacters(in: .whitespaces)
+        guard let pct = line.firstIndex(of: "%"),
+              let n = Int(line[..<pct]), !line.contains("used") else { continue }
+        let tip = line[line.index(after: pct)...].trimmingCharacters(in: .whitespaces)
+        if !tip.isEmpty { out.append((n, spanishTip(tip))) }
+    }
+    return out
+}
+
+// Estado de "Usage credits" (apagado/encendido) — la línea siguiente al título.
+func parseCreditsLine(_ text: String) -> String? {
+    let lines = text.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+    guard let i = lines.lastIndex(of: "Usage credits"), i + 1 < lines.count, !lines[i + 1].isEmpty else { return nil }
+    return spanishCredits(lines[i + 1])
+}
+
+// MARK: - Avisos
+
+let prefs = UserDefaults(suiteName: "ccusagebar.prefs") ?? .standard
+
+func notify(_ title: String, _ body: String) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    // El texto va como argumento, nunca dentro del script.
+    p.arguments = ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, body]
+    try? p.run()
+}
+
+// Un aviso por evento: cruzar 80% o 95%, y el reinicio del límite.
+func checkAlerts(_ sections: [UsageSection], send: (String, String) -> Void = notify) {
+    for s in sections {
+        let lastKey = "last.\(s.title)", levelKey = "level.\(s.title)"
+        let last = prefs.object(forKey: lastKey) as? Int
+        var alerted = prefs.integer(forKey: levelKey)
+        let level = s.percent >= 95 ? 95 : (s.percent >= 80 ? 80 : 0)
+        if let last = last, s.percent < last, s.percent < 5 || last - s.percent >= 10 {
+            send("Claude: límite reiniciado", "\(s.title): ahora en \(s.percent)%")
+            alerted = 0
+        }
+        if level > alerted {
+            send("Claude: \(s.percent)% usado", "\(s.title) pasó el \(level)%")
+        }
+        prefs.set(level, forKey: levelKey)
+        prefs.set(s.percent, forKey: lastKey)
+    }
+}
+
+// MARK: - Vistas
+
 func tintColor(for percent: Int) -> NSColor {
     switch percent {
     case ..<60: return .systemGreen
@@ -408,8 +556,33 @@ func tintColor(for percent: Int) -> NSColor {
     }
 }
 
+// Mini barra de color para la barra de menú.
+func statusImage(percent: Int) -> NSImage {
+    let image = NSImage(size: NSSize(width: 26, height: 10), flipped: false) { rect in
+        let box = rect.insetBy(dx: 0, dy: 1)
+        NSColor.systemGray.withAlphaComponent(0.4).setFill()
+        NSBezierPath(roundedRect: box, xRadius: 3, yRadius: 3).fill()
+        let w = box.width * CGFloat(max(0, min(100, percent))) / 100
+        if w > 0 {
+            tintColor(for: percent).setFill()
+            NSBezierPath(roundedRect: NSRect(x: box.minX, y: box.minY, width: max(w, 3), height: box.height), xRadius: 3, yRadius: 3).fill()
+        }
+        return true
+    }
+    image.isTemplate = false
+    return image
+}
+
 final class FlippedView: NSView {
     override var isFlipped: Bool { true }
+}
+
+final class CardView: NSView {
+    override var isFlipped: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.labelColor.withAlphaComponent(0.06).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 10, yRadius: 10).fill()
+    }
 }
 
 final class PercentBarView: NSView {
@@ -418,19 +591,24 @@ final class PercentBarView: NSView {
     override var isFlipped: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
-        let track = NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2)
         NSColor.separatorColor.withAlphaComponent(0.35).setFill()
-        track.fill()
+        NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
 
-        let clamped = max(0, min(100, percent))
-        let fillWidth = bounds.width * (clamped / 100.0)
+        let fillWidth = bounds.width * (max(0, min(100, percent)) / 100.0)
         if fillWidth > 0.5 {
-            let fillRect = NSRect(x: 0, y: 0, width: fillWidth, height: bounds.height)
-            let fillPath = NSBezierPath(roundedRect: fillRect, xRadius: bounds.height / 2, yRadius: bounds.height / 2)
             tint.setFill()
-            fillPath.fill()
+            NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: fillWidth, height: bounds.height),
+                         xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
         }
     }
+}
+
+final class ClosureButton: NSButton {
+    var onTap: (() -> Void)?
+    // Se difiere: cambiar la vista dentro de la acción del propio botón
+    // confunde a AppKit y cierra el popover.
+    @objc func fire() { let tap = onTap; DispatchQueue.main.async { tap?() } }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 func makeLabel(_ text: String, size: CGFloat, weight: NSFont.Weight = .regular, color: NSColor = .labelColor, align: NSTextAlignment = .left) -> NSTextField {
@@ -438,174 +616,370 @@ func makeLabel(_ text: String, size: CGFloat, weight: NSFont.Weight = .regular, 
     l.font = NSFont.systemFont(ofSize: size, weight: weight)
     l.textColor = color
     l.alignment = align
+    l.lineBreakMode = .byTruncatingTail
     return l
 }
 
-let usagePopoverWidth: CGFloat = 240
-let usagePopoverPadding: CGFloat = 16
+@discardableResult
+func addWrapping(_ text: String, to container: NSView, x: CGFloat, y: CGFloat, width: CGFloat, size: CGFloat, color: NSColor) -> CGFloat {
+    let l = NSTextField(wrappingLabelWithString: text)
+    l.isSelectable = false
+    l.font = .systemFont(ofSize: size)
+    l.textColor = color
+    let height = l.sizeThatFits(NSSize(width: width, height: .greatestFiniteMagnitude)).height
+    l.frame = NSRect(x: x, y: y, width: width, height: height)
+    container.addSubview(l)
+    return height
+}
 
-func buildHeader(into container: NSView, updated: String) -> CGFloat {
-    let innerWidth = usagePopoverWidth - usagePopoverPadding * 2
-    var y: CGFloat = 16
+struct PanelState {
+    var data: UsageData?
+    var error: String?
+    var fetching: Bool
+    var compact: Bool
+    var floating: Bool
+}
 
-    let title = makeLabel("Uso de Claude Code", size: 13, weight: .semibold)
-    title.frame = NSRect(x: usagePopoverPadding, y: y, width: innerWidth, height: 18)
+struct PanelActions {
+    var refresh: () -> Void = {}
+    var toggleSize: () -> Void = {}
+    var toggleFloating: () -> Void = {}
+}
+
+func buildPanel(_ state: PanelState, actions: PanelActions) -> NSView {
+    let width: CGFloat = state.compact ? 220 : 300
+    let pad: CGFloat = 14
+    let inner = width - pad * 2
+    let container = FlippedView(frame: NSRect(x: 0, y: 0, width: width, height: 0))
+    var y: CGFloat = state.floating ? 26 : 12   // espacio para el botón de cerrar
+
+    let title = makeLabel(state.compact ? "Claude" : "Uso de Claude", size: 13, weight: .semibold)
+    title.frame = NSRect(x: pad, y: y, width: inner - 70, height: 18)
     container.addSubview(title)
-    y += 18
 
-    if !updated.isEmpty {
-        let updatedLabel = makeLabel(updated, size: 10, color: .secondaryLabelColor)
-        updatedLabel.frame = NSRect(x: usagePopoverPadding, y: y, width: innerWidth, height: 14)
-        container.addSubview(updatedLabel)
-        y += 16
+    func button(_ symbol: String, _ help: String, slot: Int, _ tap: @escaping () -> Void) {
+        let b = ClosureButton(frame: NSRect(x: width - pad - 18 - CGFloat(slot) * 24, y: y, width: 18, height: 18))
+        b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: help)
+        b.toolTip = help
+        b.isBordered = false
+        b.imageScaling = .scaleProportionallyDown
+        b.onTap = tap
+        b.target = b
+        b.action = #selector(ClosureButton.fire)
+        container.addSubview(b)
     }
-    y += 8
+    button(state.floating ? "pin.slash" : "pin", state.floating ? "Volver a la barra" : "Panel flotante", slot: 0, actions.toggleFloating)
+    button(state.compact ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left",
+           state.compact ? "Modo grande" : "Modo pequeño", slot: 1, actions.toggleSize)
+    if state.fetching {
+        let spinner = NSProgressIndicator(frame: NSRect(x: width - pad - 66, y: y + 1, width: 16, height: 16))
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.startAnimation(nil)
+        container.addSubview(spinner)
+    } else {
+        button("arrow.clockwise", "Actualizar", slot: 2, actions.refresh)
+    }
+    y += 20
 
-    let divider = NSBox(frame: NSRect(x: usagePopoverPadding, y: y, width: innerWidth, height: 1))
-    divider.boxType = .separator
-    container.addSubview(divider)
-    y += 14
+    var subtitle = state.fetching ? "Actualizando…" : ""
+    if let data = state.data, !state.fetching {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "es_HN")
+        df.timeStyle = .short
+        subtitle = "Actualizado \(df.string(from: data.fetchedAt))"
+        if state.error != nil { subtitle = "Sin actualizar desde \(df.string(from: data.fetchedAt))" }
+    }
+    let sub = makeLabel(subtitle, size: 10, color: .secondaryLabelColor)
+    sub.frame = NSRect(x: pad, y: y, width: inner, height: 14)
+    container.addSubview(sub)
+    y += 20
 
-    return y
-}
-
-func buildMessageView(_ text: String) -> NSView {
-    let innerWidth = usagePopoverWidth - usagePopoverPadding * 2
-    let container = FlippedView(frame: NSRect(x: 0, y: 0, width: usagePopoverWidth, height: 0))
-    var y = buildHeader(into: container, updated: "")
-
-    let msg = NSTextField(wrappingLabelWithString: text)
-    msg.font = .systemFont(ofSize: 12)
-    msg.textColor = .secondaryLabelColor
-    msg.frame = NSRect(x: usagePopoverPadding, y: y, width: innerWidth, height: 0)
-    msg.sizeToFit()
-    msg.frame = NSRect(x: usagePopoverPadding, y: y, width: innerWidth, height: msg.frame.height)
-    container.addSubview(msg)
-    y += msg.frame.height + 16
-
-    container.frame.size.height = y
-    return container
-}
-
-func buildUsageView(sections: [UsageSection], footerLines: [String], updated: String) -> NSView {
-    let innerWidth = usagePopoverWidth - usagePopoverPadding * 2
-    let container = FlippedView(frame: NSRect(x: 0, y: 0, width: usagePopoverWidth, height: 0))
-    var y = buildHeader(into: container, updated: updated)
-
-    for section in sections {
-        let titleLabel = makeLabel(section.title, size: 12, weight: .medium)
-        titleLabel.frame = NSRect(x: usagePopoverPadding, y: y, width: innerWidth, height: 16)
-        container.addSubview(titleLabel)
-        y += 20
-
-        let bar = PercentBarView(frame: NSRect(x: usagePopoverPadding, y: y, width: innerWidth, height: 8))
-        bar.percent = CGFloat(section.percent)
-        bar.tint = tintColor(for: section.percent)
-        container.addSubview(bar)
-        y += 14
-
-        let percentLabel = makeLabel("\(section.percent)% usado", size: 11, weight: .semibold)
-        percentLabel.frame = NSRect(x: usagePopoverPadding, y: y, width: innerWidth, height: 14)
-        container.addSubview(percentLabel)
-        y += 18
-
-        let resetLabel = NSTextField(wrappingLabelWithString: section.resetText)
-        resetLabel.font = .systemFont(ofSize: 10)
-        resetLabel.textColor = .secondaryLabelColor
-        resetLabel.frame = NSRect(x: usagePopoverPadding, y: y, width: innerWidth, height: 0)
-        resetLabel.sizeToFit()
-        resetLabel.frame = NSRect(x: usagePopoverPadding, y: y, width: innerWidth, height: resetLabel.frame.height)
-        container.addSubview(resetLabel)
-        y += resetLabel.frame.height + 12
+    guard let data = state.data, !data.sections.isEmpty else {
+        let message = state.error ?? (state.fetching ? "Cargando uso…" : "Sin datos todavía.")
+        y += addWrapping(message, to: container, x: pad, y: y, width: inner, size: 12, color: .secondaryLabelColor)
+        container.frame.size.height = y + 16
+        return container
     }
 
-    if !footerLines.isEmpty {
-        let footerDivider = NSBox(frame: NSRect(x: usagePopoverPadding, y: y, width: innerWidth, height: 1))
-        footerDivider.boxType = .separator
-        container.addSubview(footerDivider)
-        y += 10
-
-        for line in footerLines {
-            let footerLabel = NSTextField(wrappingLabelWithString: line)
-            footerLabel.font = .systemFont(ofSize: 10)
-            footerLabel.textColor = .tertiaryLabelColor
-            footerLabel.frame = NSRect(x: usagePopoverPadding, y: y, width: innerWidth, height: 0)
-            footerLabel.sizeToFit()
-            footerLabel.frame = NSRect(x: usagePopoverPadding, y: y, width: innerWidth, height: footerLabel.frame.height)
-            container.addSubview(footerLabel)
-            y += footerLabel.frame.height + 6
+    for s in data.sections {
+        if state.compact {
+            let name = makeLabel(s.title, size: 11, color: .secondaryLabelColor)
+            name.frame = NSRect(x: pad, y: y, width: inner - 40, height: 14)
+            container.addSubview(name)
+            let pct = makeLabel("\(s.percent)%", size: 11, weight: .bold, align: .right)
+            pct.frame = NSRect(x: width - pad - 40, y: y, width: 40, height: 14)
+            container.addSubview(pct)
+            y += 17
+            let bar = PercentBarView(frame: NSRect(x: pad, y: y, width: inner, height: 5))
+            bar.percent = CGFloat(s.percent)
+            bar.tint = tintColor(for: s.percent)
+            container.addSubview(bar)
+            y += 13
+        } else {
+            let hasReset = !s.resetText.isEmpty
+            let card = CardView(frame: NSRect(x: pad - 4, y: y, width: inner + 8, height: hasReset ? 76 : 58))
+            let cw = card.frame.width - 24
+            let name = makeLabel(s.title, size: 12, weight: .medium)
+            name.frame = NSRect(x: 12, y: 14, width: cw - 80, height: 16)
+            card.addSubview(name)
+            let pct = makeLabel("\(s.percent)%", size: 22, weight: .bold, align: .right)
+            pct.frame = NSRect(x: 12 + cw - 80, y: 7, width: 80, height: 28)
+            card.addSubview(pct)
+            let bar = PercentBarView(frame: NSRect(x: 12, y: 40, width: cw, height: 8))
+            bar.percent = CGFloat(s.percent)
+            bar.tint = tintColor(for: s.percent)
+            card.addSubview(bar)
+            if hasReset {
+                let reset = makeLabel(s.resetDate.map(countdownText(to:)) ?? s.resetText, size: 10, color: .secondaryLabelColor)
+                reset.frame = NSRect(x: 12, y: 54, width: cw, height: 14)
+                card.addSubview(reset)
+            }
+            container.addSubview(card)
+            y += card.frame.height + 8
         }
     }
 
-    y += 12
-    container.frame.size.height = y
+    if !state.compact {
+        if !data.contributors.isEmpty {
+            y += 4
+            let t = makeLabel("Qué consume tu uso (últimas 24 h)", size: 11, weight: .medium)
+            t.frame = NSRect(x: pad, y: y, width: inner, height: 14)
+            container.addSubview(t)
+            y += 18
+            for c in data.contributors {
+                y += addWrapping("\(c.percent)%  \(c.tip)", to: container, x: pad, y: y, width: inner, size: 10, color: .secondaryLabelColor) + 4
+            }
+        }
+        for line in [data.credits].compactMap({ $0 }) + data.footer {
+            y += 4
+            y += addWrapping(line, to: container, x: pad, y: y, width: inner, size: 10, color: .tertiaryLabelColor)
+        }
+    }
+
+    container.frame.size.height = y + 10
     return container
 }
 
 // MARK: - AppDelegate
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+let refreshInterval: TimeInterval = 300
+
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
     var statusItem: NSStatusItem!
     var popover: NSPopover!
-    var claudePath: String = ""
+    var panel: NSPanel!
+    var claudePath = ""
+    var data: UsageData?
+    var lastError: String?
     var isFetching = false
+    var timers: [Timer] = []
+
+    var compact: Bool {
+        get { prefs.bool(forKey: "compact") }
+        set { prefs.set(newValue, forKey: "compact") }
+    }
+    var floating: Bool {
+        get { prefs.bool(forKey: "floating") }
+        set { prefs.set(newValue, forKey: "floating") }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         claudePath = resolveClaudePath()
 
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.autosaveName = "CCUsageBar"   // recuerda dónde lo movió el usuario
         if let button = statusItem.button {
-            button.image = NSImage(systemSymbolName: "gauge.with.dots.needle.50percent", accessibilityDescription: "CC Usage")
-            button.action = #selector(togglePopover(_:))
+            button.image = NSImage(systemSymbolName: "gauge.with.dots.needle.50percent", accessibilityDescription: "Uso de Claude")
+            button.imagePosition = .imageLeft
+            if button.image == nil { button.title = "Claude" }
+            button.action = #selector(statusClicked(_:))
             button.target = self
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
 
         popover = NSPopover()
         popover.behavior = .transient
         popover.delegate = self
-        setPopoverContent(buildMessageView("Clic para ver tu uso."))
+
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200),
+                        styleMask: [.titled, .closable, .nonactivatingPanel, .fullSizeContentView],
+                        backing: .buffered, defer: false)
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+        panel.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        panel.standardWindowButton(.zoomButton)?.isHidden = true
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.hidesOnDeactivate = false
+        panel.isReleasedWhenClosed = false
+        panel.isMovableByWindowBackground = true
+        panel.delegate = self
+
+        if floating { showPanel() }
+        refresh()
+
+        let auto = Timer(timeInterval: refreshInterval, repeats: true) { [weak self] _ in self?.refresh() }
+        auto.tolerance = 30
+        // Solo redibuja la cuenta regresiva si hay algo a la vista.
+        let tick = Timer(timeInterval: 60, repeats: true) { [weak self] _ in self?.render() }
+        timers = [auto, tick]
+        timers.forEach { RunLoop.main.add($0, forMode: .common) }
+
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { self?.refresh() }
+        }
+    }
+
+    func refresh() {
+        guard !isFetching else { return }
+        isFetching = true
+        render()
+        UsageFetcher(claudePath: claudePath).fetch { [weak self] result in
+            self?.handle(result)
+        }
+    }
+
+    func handle(_ result: Result<String, Error>) {
+        isFetching = false
+        switch result {
+        case .success(let text):
+            let sections = parseUsageSections(text)
+            if sections.isEmpty {
+                lastError = "No se reconoció la respuesta de /usage."
+            } else {
+                lastError = nil
+                data = UsageData(sections: sections, footer: parseFooterLines(text),
+                                 contributors: parseContributors(text), credits: parseCreditsLine(text), fetchedAt: Date())
+                statusItem.button?.image = statusImage(percent: sections[0].percent)
+                statusItem.button?.title = " \(sections[0].percent)%"
+                checkAlerts(sections)
+            }
+        case .failure(let error):
+            lastError = "No se pudo obtener el uso.\n\n\(error.localizedDescription)"
+        }
+        render()
+    }
+
+    func makeView() -> NSView {
+        let state = PanelState(data: data, error: lastError, fetching: isFetching, compact: compact, floating: floating)
+        return buildPanel(state, actions: PanelActions(
+            refresh: { [weak self] in self?.refresh() },
+            toggleSize: { [weak self] in self?.toggleSize() },
+            toggleFloating: { [weak self] in self?.toggleFloating() }))
+    }
+
+    func render() {
+        if floating && panel.isVisible {
+            // Se conserva la esquina superior izquierda al cambiar de tamaño.
+            place(makeView(), left: panel.frame.minX, top: panel.frame.maxY)
+        } else if popover.isShown {
+            setPopoverContent(makeView())
+        }
     }
 
     func setPopoverContent(_ view: NSView) {
+        let size = view.frame.size
         let vc = NSViewController()
         vc.view = view
         popover.contentViewController = vc
-        popover.contentSize = view.frame.size
+        popover.contentSize = size
     }
 
-    @objc func togglePopover(_ sender: Any?) {
-        guard let button = statusItem.button else { return }
-        if popover.isShown {
-            popover.performClose(sender)
+    func place(_ view: NSView, left: CGFloat, top: CGFloat) {
+        // El tamaño se toma antes: al asignar contentView, la ventana lo pisa.
+        let size = view.frame.size
+        panel.contentView = view
+        panel.setFrame(NSRect(x: left, y: top - size.height, width: size.width, height: size.height), display: true)
+    }
+
+    func showPanel() {
+        let view = makeView()
+        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
+        var left = screen.maxX - view.frame.width - 20, top = screen.maxY - 20
+        if prefs.object(forKey: "panelLeft") != nil {
+            left = CGFloat(prefs.double(forKey: "panelLeft"))
+            top = CGFloat(prefs.double(forKey: "panelTop"))
+        }
+        // Si la posición guardada quedó fuera (monitor desconectado), volver a la vista.
+        if !NSScreen.screens.contains(where: { $0.visibleFrame.contains(NSPoint(x: left + 40, y: top - 40)) }) {
+            left = screen.maxX - view.frame.width - 20
+            top = screen.maxY - 20
+        }
+        place(view, left: left, top: top)
+        panel.orderFrontRegardless()
+    }
+
+    func toggleSize() {
+        compact.toggle()
+        render()
+    }
+
+    func toggleFloating() {
+        if floating {
+            floating = false
+            panel.orderOut(nil)
+        } else {
+            floating = true
+            popover.performClose(nil)
+            showPanel()
+        }
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        guard floating else { return }
+        prefs.set(Double(panel.frame.minX), forKey: "panelLeft")
+        prefs.set(Double(panel.frame.maxY), forKey: "panelTop")
+    }
+
+    func windowWillClose(_ notification: Notification) { floating = false }
+
+    // Arrastrar el popover fuera de la barra lo convierte en panel flotante.
+    func popoverShouldDetach(_ popover: NSPopover) -> Bool { true }
+
+    func detachableWindow(for popover: NSPopover) -> NSWindow? {
+        floating = true
+        place(makeView(), left: panel.frame.minX, top: panel.frame.maxY)
+        return panel
+    }
+
+    // Clic derecho (o ctrl+clic) → menú; clic normal → panel.
+    @objc func statusClicked(_ sender: Any?) {
+        if let e = NSApp.currentEvent, e.type == .rightMouseUp || e.modifierFlags.contains(.control) {
+            let menu = NSMenu()
+            func item(_ title: String, _ action: Selector) {
+                let i = NSMenuItem(title: title, action: action, keyEquivalent: "")
+                i.target = self
+                menu.addItem(i)
+            }
+            item("Actualizar ahora", #selector(menuRefresh))
+            item(compact ? "Modo grande" : "Modo pequeño", #selector(menuSize))
+            item(floating ? "Volver a la barra" : "Panel flotante", #selector(menuFloating))
+            menu.addItem(.separator())
+            menu.addItem(NSMenuItem(title: "Salir de CCUsageBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+            statusItem.menu = menu
+            statusItem.button?.performClick(nil)
+            statusItem.menu = nil
             return
         }
-        setPopoverContent(buildMessageView("Cargando uso…"))
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-
-        guard !isFetching else { return }
-        isFetching = true
-        UsageFetcher(claudePath: claudePath).fetch { [weak self] result in
-            guard let self = self else { return }
-            self.isFetching = false
-            switch result {
-            case .success(let text):
-                let sections = parseUsageSections(text)
-                let footer = parseFooterLines(text)
-                let df = DateFormatter()
-                df.timeStyle = .short
-                df.dateStyle = .none
-                let updated = "Actualizado \(df.string(from: Date()))"
-                if sections.isEmpty {
-                    self.setPopoverContent(buildMessageView(text))
-                } else {
-                    self.setPopoverContent(buildUsageView(sections: sections, footerLines: footer, updated: updated))
-                }
-            case .failure(let error):
-                self.setPopoverContent(buildMessageView("No se pudo obtener el uso.\n\n\(error.localizedDescription)"))
-            }
+        guard let button = statusItem.button else { return }
+        if floating {
+            showPanel()
+        } else if popover.isShown {
+            popover.performClose(sender)
+            return
+        } else {
+            setPopoverContent(makeView())
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
+        // Se muestra lo último al instante y se actualiza si ya está viejo.
+        if data.map({ Date().timeIntervalSince($0.fetchedAt) > 60 }) ?? true { refresh() }
     }
+
+    @objc func menuRefresh() { refresh() }
+    @objc func menuSize() { toggleSize() }
+    @objc func menuFloating() { toggleFloating() }
 }
 
 let app = NSApplication.shared
