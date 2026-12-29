@@ -17,7 +17,7 @@ Icono en la barra de menú que muestra tu uso de [Claude Code](https://claude.co
 
 - macOS 11 o posterior (Apple Silicon o Intel). Probada en macOS 26.
 - Herramientas de línea de comandos de Apple: `xcode-select --install`
-- [Claude Code](https://claude.com/claude-code) instalado y con sesión iniciada con un plan de suscripción: abre `claude` una vez y comprueba que `/usage` muestre porcentajes. Probada con la versión 2.1.347.
+- [Claude Code](https://claude.com/claude-code) instalado y con sesión iniciada con un plan de suscripción: abre `claude` una vez y comprueba que `/usage` muestre porcentajes. Probada con la versión 2.1.358.
 
 ## Instalación
 
@@ -60,7 +60,7 @@ En reposo usa unos 30 MB de memoria. Cada actualización abre Claude Code unos s
 - No hace llamadas de red propias: la conexión la hace tu `claude`.
 - No lee ni guarda tu token.
 - Abre `claude` siempre en una carpeta propia y vacía (`~/Library/Application Support/CCUsageBar/workspace`), y solo ahí acepta el diálogo "trust this folder".
-- La sesión oculta no carga conectores MCP ni escribe en tu historial de prompts. Tus hooks globales de Claude Code, si tienes, sí se ejecutan.
+- La sesión oculta arranca con `--safe-mode`: no carga plugins, hooks, conectores MCP ni CLAUDE.md, y no escribe en tu historial de prompts. En versiones de Claude Code sin esa opción, reintenta sin ella.
 
 ## Cómo funciona
 

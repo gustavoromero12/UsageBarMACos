@@ -248,7 +248,9 @@ final class UsageFetcher {
     // Corre `claude`, acepta el diálogo de "trust folder" si aparece,
     // manda /usage, espera a que la pantalla se estabilice y devuelve
     // el texto reconstruido de la pantalla final.
-    func fetch(completion: @escaping (Result<String, Error>) -> Void) {
+    // Si falla, reintenta una vez; si el claude instalado no conoce
+    // --safe-mode (versión vieja), el reintento va sin esa opción.
+    func fetch(safeMode: Bool = true, retries: Int = 1, completion: @escaping (Result<String, Error>) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             var master: Int32 = 0
             var slave: Int32 = 0
@@ -261,7 +263,7 @@ final class UsageFetcher {
 
             let process = Process()
             process.executableURL = URL(fileURLWithPath: self.claudePath)
-            process.arguments = ["--strict-mcp-config", "--permission-mode", "default"]  // sin conectores: arranca más ligero
+            process.arguments = (safeMode ? ["--safe-mode"] : []) + ["--strict-mcp-config", "--permission-mode", "default"]  // sin mods/plugins/conectores: un panel puede tapar el prompt
             // Carpeta propia y vacía: el "trust this folder" solo se acepta aquí.
             let workspace = URL(fileURLWithPath: NSHomeDirectory() + "/Library/Application Support/CCUsageBar/workspace")
             try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
@@ -323,12 +325,15 @@ final class UsageFetcher {
                     trustSent = true
                     continue
                 }
-                if !usageSent && (text.contains("? for shortcuts") || text.contains("auto mode on") || text.contains("Try \"create") || text.contains("/effort")) {
+                // El cuadro de entrada: una línea "───" y debajo "❯" (no un menú numerado).
+                let promptBox = text.range(of: "─{10,}\\n❯(?!\\s*\\d)", options: .regularExpression) != nil
+                if !usageSent && (promptBox || text.contains("? for shortcuts") || text.contains("mode on") || text.contains("Try \"") || text.contains("auto mode on") || text.contains("Try \"create") || text.contains("/effort")) {
                     Thread.sleep(forTimeInterval: 0.3)
                     _ = Darwin.write(master, "/usage\r", 7)
                     usageSent = true
                     continue
                 }
+                if !process.isRunning { break }
                 if usageSent {
                     let size = bufferSize()
                     if size != lastSize {
@@ -358,7 +363,10 @@ final class UsageFetcher {
             let rendered = grid.renderPlainText()
 
             DispatchQueue.main.async {
-                if !usageSent || rendered.isEmpty {
+                let ok = usageSent && rendered.contains("% used")
+                if !ok && retries > 0 {
+                    self.fetch(safeMode: safeMode && !rendered.contains("unknown option"), retries: retries - 1, completion: completion)
+                } else if !usageSent || rendered.isEmpty {
                     completion(.failure(NSError(domain: "CCUsageBar", code: 2, userInfo: [NSLocalizedDescriptionKey: "No se pudo leer /usage a tiempo. Abre claude en la Terminal y comprueba que hayas iniciado sesión."])))
                 } else {
                     completion(.success(rendered))
@@ -395,7 +403,7 @@ func regexGroups(_ pattern: String, _ text: String) -> [String]? {
 
 // "Resets 11pm (America/Tegucigalpa) · …"  o  "Resets Dec 21 at 2:59am (…)"
 func parseResetDate(_ text: String, now: Date = Date()) -> Date? {
-    let pattern = "Resets (?:([A-Z][a-z]{2}) (\\d{1,2})(?: at|,)? )?(\\d{1,2})(?::(\\d{2}))?(am|pm)(?: \\(([^)]+)\\))?"
+    let pattern = "Resets (?:([A-Z][a-z]{2}) (\\d{1,2})(?:, \\d{4})?(?: at|,)? )?(\\d{1,2})(?::(\\d{2}))?(am|pm)(?: \\(([^)]+)\\))?"
     guard let g = regexGroups(pattern, text), var hour = Int(g[3]) else { return nil }
     hour %= 12
     if g[5] == "pm" { hour += 12 }
@@ -423,7 +431,8 @@ func countdownText(to date: Date) -> String {
     return "Se reinicia en \(minutes / 1440) d \((minutes % 1440) / 60) h"
 }
 
-func spanishTitle(_ title: String) -> String {
+func spanishTitle(_ raw: String) -> String {
+    let title = raw.components(separatedBy: " · ")[0]  // quita promos tipo "· 2x"
     if title == "Current session" { return "Sesión actual" }
     if title == "Current week (all models)" { return "Semana (todos)" }
     if let g = regexGroups("^Current week \\((.+?)(?: only)?\\)$", title) { return "Semana (\(g[1]))" }
